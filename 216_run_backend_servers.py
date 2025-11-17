@@ -6,19 +6,19 @@ import time
 
 servers = [
     #start kafka
-    {
-        "host": "192.168.100.219",
-        "user": "user",
-        "password": "123@hsr",
-        "path": "/home/user/Documents/kafka",
-        "venv": "/home/user/Servers/Conflict_management/cm-venv/bin/activate",
-        "commands": [
-            # "pkill -f 'manage.py runserver' || true",
-            # "nohup python manage.py bulk_upload",
-            "docker compose down",
-            "docker compose up -d"
-        ]
-    },
+    # {
+    #     "host": "192.168.100.219",
+    #     "user": "user",
+    #     "password": "123@hsr",
+    #     "path": "/home/user/Documents/kafka",
+    #     "venv": "/home/user/Servers/Conflict_management/cm-venv/bin/activate",
+    #     "commands": [
+    #         # "pkill -f 'manage.py runserver' || true",
+    #         # "nohup python manage.py bulk_upload",
+    #         "docker compose down",
+    #         "docker compose up -d"
+    #     ]
+    # },
     {
         "host": "192.168.100.216",
         "user": "user",
@@ -30,6 +30,7 @@ servers = [
             "lsof -t -i:8000 | xargs -r kill",
             "nohup python manage.py runserver 0.0.0.0:8000 &",
             "nohup python manage.py bulk_upload",
+            "nohup python manage.py start_chat_consumer &",
         ]
     },
     {
@@ -86,8 +87,10 @@ def run_remote_commands(server):
             password=server['password']
         )
         print(f"✅ Connected to {server['host']}")
-
-        base_cmd = f"cd {server['path']} && source {server['venv']} && "
+        if "venv" in server and server["venv"] is not None and server["venv"] != "":
+            base_cmd = f"cd {server['path']} && source {server['venv']} && "
+        else:
+            base_cmd = f"cd {server['path']} && "
 
         for cmd in server['commands']:
             print(f"🚀 Running: {cmd}")
