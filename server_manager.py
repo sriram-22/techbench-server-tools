@@ -25,7 +25,7 @@ import socket
 import sys
 import time
 from dataclasses import dataclass
-from typing import List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 
 def resource_path(relative_path: str) -> str:
@@ -96,6 +96,37 @@ def bold(text: str) -> str:
 # ==========================
 # Data Models
 # ==========================
+import requests  # pip install requests
+
+def check_http(
+    url: str,
+    timeout: int = 5,
+    verify_tls: bool = True,
+    expect_status: int = 200,
+    expect_text: Optional[str] = None,
+) -> Tuple[bool, str]:
+    """
+    HEAD first; if HEAD not allowed, fall back to GET.
+    Follows redirects. Optionally asserts body contains expect_text.
+    """
+    try:
+        resp = requests.head(url, timeout=timeout, allow_redirects=True, verify=verify_tls)
+        # some backends don't implement HEAD well
+        if resp.status_code >= 400 or resp.request.method != "HEAD":
+            resp = requests.get(url, timeout=timeout, allow_redirects=True, verify=verify_tls)
+        if resp.status_code != expect_status:
+            return False, f"HTTP {resp.status_code} (expected {expect_status})."
+        if expect_text is not None and (expect_text not in resp.text):
+            return False, "Page loaded but expected text not found."
+        return True, "HTTP check OK."
+    except requests.exceptions.SSLError:
+        return False, "TLS/SSL verification failed."
+    except requests.exceptions.ConnectTimeout:
+        return False, "HTTP timeout (proxy/VPN/firewall?)."
+    except requests.exceptions.ConnectionError as e:
+        return False, f"HTTP connection error: {e}"
+    except Exception as e:
+        return False, f"HTTP error: {e}"
 
 @dataclass
 class ServerConfig:
@@ -106,6 +137,7 @@ class ServerConfig:
     ssh_port: int
     ssh_user: str
     ssh_password: str
+    health_check: Optional[Dict[str, Any]] = None
 
     # Django-specific
     django_port: Optional[int] = None
@@ -472,6 +504,8 @@ def load_config(path: str) -> List[ServerConfig]:
                     expected_networks=list(item.get("expected_networks", [])),
                     # 👇 new
                     use_sudo=bool(item.get("use_sudo", False)),
+                    # for health check extension
+                    health_check=item.get("health_check"),
                 )
             )
         except (KeyError, TypeError, ValueError) as exc:
@@ -661,6 +695,38 @@ class MultiServiceManager:
         print()
 
     def _check_django(self, server: ServerConfig) -> None:
+        hc = server.health_check or {}
+        hc_type = str(hc.get("type", "tcp")).lower()
+
+        # -------- HTTP health (public URL behind reverse proxy) --------
+        if hc_type == "http":
+            url = hc.get("url")
+            if not url:
+                print("  Django     : Misconfigured health_check (missing url).")
+                server.service_ok = False
+                server.service_status_msg = "health_check.url missing"
+                return
+
+            print(f"  Health URL : {cyan(url)}")
+            ok, msg = check_http(
+                url=url,
+                timeout=int(hc.get("timeout", 5)),
+                verify_tls=bool(hc.get("verify_tls", True)),
+                expect_status=int(hc.get("expect_status", 200)),
+                expect_text=hc.get("expect_text"),
+            )
+            server.service_ok = ok
+            server.service_status_msg = msg
+
+            if ok:
+                print(f"  Status     : {self._status_badge(True)} {green('Django RUNNING (HTTP)')}")
+            else:
+                print(f"  Status     : {self._status_badge(False)} {yellow('Django DOWN (HTTP)')}")
+                print(f"               Reason: {msg}")
+                print("               Suggestion: Start Django via this tool (option).")
+            return
+
+        # -------- Default TCP health (direct port) --------
         if not server.django_port:
             print("  Django     : No django_port configured.")
             server.service_ok = False
@@ -675,7 +741,7 @@ class MultiServiceManager:
         server.service_status_msg = msg_dj
 
         if ok_dj:
-            print(f"  Status     : {self._status_badge(True)} {green('Django RUNNING')}")
+            print(f"  Status     : {self._status_badge(True)} {green('Django RUNNING (TCP)')}")
         else:
             print(f"  Status     : {self._status_badge(False)} {yellow('Django DOWN or unreachable')}")
             print(f"               Reason: {msg_dj}")
@@ -706,6 +772,7 @@ class MultiServiceManager:
         print("-" * 80)
         print(f"  {bold('Number')} : Start / fix a single service")
         print(f"  {bold('A')}      : Start ALL services (Django + Kafka)")
+        print(f"  {bold('L')}      : View Django logs (last 50 lines)")
         print(f"  {bold('S')}      : Open SSH shell into a server")
         print(f"  {bold('R')}      : Refresh status")
         print(f"  {bold('0')}      : Exit")
@@ -733,6 +800,11 @@ class MultiServiceManager:
 
         if choice_str.lower() == "s":
             self._open_ssh_shell()
+            print()
+            return
+        
+        if choice_str.lower() == "l":
+            self._view_django_logs()
             print()
             return
 
@@ -809,25 +881,39 @@ class MultiServiceManager:
         print(green("Result   : Start command sent successfully."))
         print(f"Logs     : {server.project_dir}/django_server.log on remote server.\n")
 
-        # 🔁 Re-check with retries (same logic you already had)
-        print("Re-checking Django port (a few attempts)...")
+        # 🔁 Re-check with retries (HTTP if configured; else TCP)
+        hc = server.health_check or {}
+        hc_type = str(hc.get("type", "tcp")).lower()
+
+        print("Re-checking Django health (a few attempts)...")
         max_attempts = 10
         ok_django = False
         msg_django = ""
+
         for attempt in range(1, max_attempts + 1):
             time.sleep(2)
-            ok_django, msg_django = check_tcp(
-                server.django_host,
-                int(server.django_port),
-                DJANGO_CONNECT_TIMEOUT_SECONDS,
-            )
-            if ok_django:
-                print(
-                    green(
-                        f"✅ Django is now RUNNING at: "
-                        f"http://{server.django_host}:{server.django_port}"
-                    )
+            if hc_type == "http":
+                url = hc.get("url")
+                ok_django, msg_django = check_http(
+                    url=url,
+                    timeout=int(hc.get("timeout", 5)),
+                    verify_tls=bool(hc.get("verify_tls", True)),
+                    expect_status=int(hc.get("expect_status", 200)),
+                    expect_text=hc.get("expect_text"),
                 )
+                dest = url
+                label = "HTTP"
+            else:
+                ok_django, msg_django = check_tcp(
+                    server.django_host,
+                    int(server.django_port),
+                    DJANGO_CONNECT_TIMEOUT_SECONDS,
+                )
+                dest = f"http://{server.django_host}:{server.django_port}"
+                label = "TCP"
+
+            if ok_django:
+                print(green(f"✅ Django is now RUNNING ({label}) at: {dest}"))
                 break
             else:
                 print(f"   Attempt {attempt}/{max_attempts} failed: {msg_django}")
@@ -939,6 +1025,59 @@ class MultiServiceManager:
             print("   Make sure OpenSSH Client is installed and in PATH.\n")
         except Exception as exc:
             print(red(f"❌ Failed to start SSH client: {exc}\n"))
+
+    def _view_django_logs(self) -> None:
+        print()
+        print(bold("📜 View Django logs (django_server.log)"))
+        django_indices = [i for i, s in enumerate(self.servers, start=1) if s.service_type.lower() == "django"]
+        if not django_indices:
+            print(yellow("No Django servers configured.\n"))
+            return
+        for i in django_indices:
+            s = self.servers[i-1]
+            print(f"  {i}. {s.name} ({s.ssh_target})")
+        print("  0. Cancel")
+
+        try:
+            choice = input("Select Django server number: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print(); return
+
+        if not choice.isdigit():
+            print(yellow("Invalid input. Returning to menu.\n")); return
+
+        num = int(choice)
+        if num == 0:
+            print(); return
+        if num < 1 or num > len(self.servers):
+            print(yellow("Invalid server number. Returning to menu.\n")); return
+
+        s = self.servers[num - 1]
+        if s.service_type.lower() != "django":
+            print(yellow("Selected server is not a Django service.\n")); return
+        if not s.project_dir:
+            print(red(f"project_dir is not configured for '{s.name}'.\n")); return
+
+        log_path = f"{s.project_dir}/django_server.log"
+        cmd = f"cd {s.project_dir} && tail -n 50 django_server.log || echo 'Log file not found: {log_path}'"
+        print()
+        print(bold(f"📄 Last 50 lines of {log_path} on {s.ssh_target}:"))
+
+        ok, out, err = ssh_run_simple_command(s, cmd)
+        if out:
+            print()
+            for line in out.splitlines():
+                print(f"  {line}")
+        if err:
+            print()
+            print(yellow("STDERR:"))
+            for line in err.splitlines():
+                print(f"  {line}")
+        if not ok:
+            print()
+            print(yellow("⚠️ Could not retrieve logs (SSH/remote error)."))
+        print()
+
 
 
 
