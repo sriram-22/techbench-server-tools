@@ -154,6 +154,11 @@ class ServerConfig:
     # NEW: whether to run commands via sudo
     use_sudo: bool = False
 
+    # Background daemons (kafka consumer, celery, etc.)
+    background_workers: List[Dict[str, Any]] = None
+    # One-time commands run after Django starts (e.g. bulk_upload)
+    startup_commands: List[Dict[str, Any]] = None
+
     # Internal runtime status (for pretty dashboard)
     ssh_ok: bool = False
     service_ok: bool = False
@@ -202,6 +207,10 @@ class ServerConfig:
             self.expected_networks = []
         if self.commands is None:
             self.commands = []
+        if self.background_workers is None:
+            self.background_workers = []
+        if self.startup_commands is None:
+            self.startup_commands = []
 
 
 # ==========================
@@ -502,10 +511,10 @@ def load_config(path: str) -> List[ServerConfig]:
                     commands=item.get("commands"),
 
                     expected_networks=list(item.get("expected_networks", [])),
-                    # 👇 new
                     use_sudo=bool(item.get("use_sudo", False)),
-                    # for health check extension
                     health_check=item.get("health_check"),
+                    background_workers=list(item.get("background_workers", [])),
+                    startup_commands=list(item.get("startup_commands", [])),
                 )
             )
         except (KeyError, TypeError, ValueError) as exc:
@@ -724,6 +733,9 @@ class MultiServiceManager:
                 print(f"  Status     : {self._status_badge(False)} {yellow('Django DOWN (HTTP)')}")
                 print(f"               Reason: {msg}")
                 print("               Suggestion: Start Django via this tool (option).")
+
+            if server.background_workers:
+                self._print_worker_status(server)
             return
 
         # -------- Default TCP health (direct port) --------
@@ -746,6 +758,9 @@ class MultiServiceManager:
             print(f"  Status     : {self._status_badge(False)} {yellow('Django DOWN or unreachable')}")
             print(f"               Reason: {msg_dj}")
             print("               Suggestion: Start Django via this tool (option).")
+
+        if server.background_workers:
+            self._print_worker_status(server)
 
     def _check_kafka(self, server: ServerConfig) -> None:
         if not server.kafka_port:
@@ -772,6 +787,7 @@ class MultiServiceManager:
         print("-" * 80)
         print(f"  {bold('Number')} : Start / fix a single service")
         print(f"  {bold('A')}      : Start ALL services (Django + Kafka)")
+        print(f"  {bold('W')}      : Manage background workers (Celery / Kafka consumer)")
         print(f"  {bold('L')}      : View Django logs (last 50 lines)")
         print(f"  {bold('S')}      : Open SSH shell into a server")
         print(f"  {bold('R')}      : Refresh status")
@@ -803,6 +819,11 @@ class MultiServiceManager:
             print()
             return
         
+        if choice_str.lower() == "w":
+            self._manage_workers_menu()
+            print()
+            return
+
         if choice_str.lower() == "l":
             self._view_django_logs()
             print()
@@ -923,6 +944,17 @@ class MultiServiceManager:
             print("   Suggestion: SSH into server and inspect django_server.log:")
             print(f"      cd {server.project_dir}")
             print("      tail -n 50 django_server.log")
+
+        # Run one-time startup commands (e.g. bulk_upload) then start background workers
+        if server.startup_commands:
+            print()
+            print(bold("  ▶ Running one-time startup commands..."))
+            self._run_startup_commands(server)
+
+        if server.background_workers:
+            print()
+            print(bold("  ▶ Starting background workers..."))
+            self._start_workers(server)
 
 
     def _start_kafka_service(self, server: ServerConfig) -> None:
@@ -1079,6 +1111,279 @@ class MultiServiceManager:
         print()
 
 
+
+
+    # ---------- Worker helpers ----------
+
+    def _resolve_worker_cmd(self, server: ServerConfig, raw_cmd: str) -> str:
+        """Replace bare 'python' / 'celery' with venv-resolved binaries."""
+        cmd = raw_cmd
+        if server.venv_base_dir:
+            if cmd.startswith("python "):
+                cmd = f"{server.venv_python} " + cmd[len("python "):]
+            elif cmd.startswith("celery "):
+                cmd = f"{server.venv_base_dir}/bin/celery " + cmd[len("celery "):]
+        return cmd
+
+    def _build_worker_nohup_cmd(self, server: ServerConfig, worker: Dict[str, Any]) -> str:
+        """Return the full shell one-liner that kills any existing instance then launches via nohup."""
+        raw_cmd = worker["command"]
+        log_file = worker.get("log_file", worker["name"].replace(" ", "_") + ".log")
+        process_match = worker.get("process_match", raw_cmd)
+        cmd = self._resolve_worker_cmd(server, raw_cmd)
+        return (
+            f"cd {server.project_dir} && "
+            f"pkill -f '{process_match}' 2>/dev/null; sleep 1; "
+            f"nohup {cmd} >> {log_file} 2>&1 &"
+        )
+
+    def _build_startup_nohup_cmd(self, server: ServerConfig, sc: Dict[str, Any]) -> str:
+        """Return nohup one-liner for a one-time startup command."""
+        raw_cmd = sc["command"]
+        log_file = sc.get("log_file", sc["name"].replace(" ", "_") + ".log")
+        cmd = self._resolve_worker_cmd(server, raw_cmd)
+        return f"cd {server.project_dir} && nohup {cmd} >> {log_file} 2>&1 &"
+
+    def _check_workers_ssh(self, server: ServerConfig) -> List[Tuple[str, bool]]:
+        """SSH ps-aux check for each configured background worker. Returns (name, is_running)."""
+        results = []
+        for w in server.background_workers:
+            pattern = w.get("process_match", w["name"])
+            ok, out, _ = ssh_run_simple_command(server, f"ps aux | grep -E '{pattern}' | grep -v grep")
+            results.append((w["name"], ok and bool(out.strip())))
+        return results
+
+    def _print_worker_status(self, server: ServerConfig) -> None:
+        """Print inline worker status rows during dashboard rendering."""
+        statuses = self._check_workers_ssh(server)
+        for wname, wrunning in statuses:
+            badge = green("[UP]") if wrunning else red("[DOWN]")
+            print(f"  Worker     : {badge} {wname}")
+
+    def _start_workers(self, server: ServerConfig) -> None:
+        """Kill-then-nohup-start every background worker for the given server."""
+        if not server.background_workers:
+            return
+        client = paramiko.SSHClient()
+        client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        try:
+            client.connect(
+                hostname=server.ssh_host,
+                port=server.ssh_port,
+                username=server.ssh_user,
+                password=server.ssh_password,
+                timeout=SSH_CONNECT_TIMEOUT_SECONDS,
+            )
+        except Exception as exc:
+            print(red(f"    ❌ SSH connect failed for workers: {exc}"))
+            return
+        try:
+            for w in server.background_workers:
+                shell_cmd = self._build_worker_nohup_cmd(server, w)
+                print(f"    ▶ {cyan('Starting')} {bold(w['name'])} …")
+                _, stdout, stderr = client.exec_command(f"bash -lc '{shell_cmd}'")
+                time.sleep(1.5)
+                err = stderr.read().decode("utf-8", errors="ignore").strip()
+                if err and "nohup" not in err.lower():
+                    print(yellow(f"      ⚠ {err[:200]}"))
+                else:
+                    print(green(f"      ✅ {w['name']} launched → {w.get('log_file', w['name'] + '.log')}"))
+        finally:
+            client.close()
+
+    def _run_startup_commands(self, server: ServerConfig) -> None:
+        """Fire one-time startup commands (e.g. bulk_upload) as background jobs."""
+        if not server.startup_commands:
+            return
+        client = paramiko.SSHClient()
+        client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        try:
+            client.connect(
+                hostname=server.ssh_host,
+                port=server.ssh_port,
+                username=server.ssh_user,
+                password=server.ssh_password,
+                timeout=SSH_CONNECT_TIMEOUT_SECONDS,
+            )
+        except Exception as exc:
+            print(red(f"    ❌ SSH connect failed for startup commands: {exc}"))
+            return
+        try:
+            for sc in server.startup_commands:
+                shell_cmd = self._build_startup_nohup_cmd(server, sc)
+                print(f"    ▶ {cyan('Running')} {bold(sc['name'])} …")
+                client.exec_command(f"bash -lc '{shell_cmd}'")
+                time.sleep(1)
+                log = sc.get("log_file", sc["name"] + ".log")
+                print(green(f"      ✅ {sc['name']} started in background → {log}"))
+        finally:
+            client.close()
+
+    # ---------- Worker management menu ----------
+
+    def _manage_workers_menu(self) -> None:
+        worker_servers = [(i, s) for i, s in enumerate(self.servers, 1) if s.background_workers]
+        if not worker_servers:
+            print(yellow("No servers have background workers configured.\n"))
+            return
+
+        print()
+        print("=" * 80)
+        print(bold("  ⚙️  BACKGROUND WORKER MANAGEMENT"))
+        print("-" * 80)
+
+        for idx, srv in worker_servers:
+            print(f"  {idx}. {bold(srv.name)} ({srv.ssh_target})")
+            if srv.ssh_ok:
+                for wname, wrunning in self._check_workers_ssh(srv):
+                    badge = green("[UP]  ") if wrunning else red("[DOWN]")
+                    print(f"       {badge}  {wname}")
+            else:
+                print(f"       {yellow('(SSH unreachable — run a Refresh first)')}")
+        print("  0. Back to main menu")
+        print("=" * 80)
+
+        try:
+            choice = input("Select server: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            return
+
+        if not choice.isdigit() or int(choice) == 0:
+            return
+
+        num = int(choice)
+        selected = next(
+            (s for i, s in enumerate(self.servers, 1) if i == num and s.background_workers),
+            None,
+        )
+        if not selected:
+            print(red("Invalid choice."))
+            return
+
+        self._worker_action_menu(selected)
+
+    def _worker_action_menu(self, server: ServerConfig) -> None:
+        print()
+        print(bold(f"  Workers on {server.name} ({server.ssh_target})"))
+        print("-" * 80)
+
+        statuses = self._check_workers_ssh(server)
+        for idx, (wname, wrunning) in enumerate(statuses, 1):
+            badge = green("[RUNNING]") if wrunning else red("[DOWN]   ")
+            print(f"  {idx}. {badge}  {wname}")
+
+        print()
+        print(f"  {bold('A')} : Start / restart ALL workers")
+        print(f"  {bold('K')} : Kill a worker")
+        print(f"  {bold('L')} : View worker logs (last 50 lines)")
+        print(f"  {bold('0')} : Back")
+        print("=" * 80)
+
+        try:
+            choice = input("Your choice: ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            return
+
+        print()
+        if choice == "0":
+            return
+        elif choice == "a":
+            self._start_workers(server)
+        elif choice == "k":
+            self._kill_worker_menu(server, statuses)
+        elif choice == "l":
+            self._view_worker_logs_menu(server)
+        elif choice.isdigit():
+            idx = int(choice)
+            if 1 <= idx <= len(server.background_workers):
+                w = server.background_workers[idx - 1]
+                shell_cmd = self._build_worker_nohup_cmd(server, w)
+                print(f"  Starting {bold(w['name'])} on {bold(server.name)}...")
+                ok, err = ssh_fire_and_forget(server, f"bash -lc '{shell_cmd}'")
+                if ok:
+                    print(green(f"  ✅ Start command sent for {w['name']}."))
+                else:
+                    print(red(f"  ❌ Failed: {err}"))
+            else:
+                print(red("  Invalid worker number."))
+        else:
+            print(red("  Invalid input."))
+        print()
+
+    def _kill_worker_menu(self, server: ServerConfig, statuses: List[Tuple[str, bool]]) -> None:
+        running = [(i, wname) for i, (wname, wup) in enumerate(statuses, 1) if wup]
+        if not running:
+            print(yellow("  No workers are currently running.\n"))
+            return
+
+        print("  Select worker to kill:")
+        for idx, wname in running:
+            print(f"    {idx}. {wname}")
+        print("    0. Cancel")
+
+        try:
+            ch = input("  Your choice: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            return
+
+        if not ch.isdigit() or int(ch) == 0:
+            return
+
+        num = int(ch)
+        matched = next(
+            (w for i, w in enumerate(server.background_workers, 1) if i == num),
+            None,
+        )
+        if not matched:
+            print(red("  Invalid choice."))
+            return
+
+        pattern = matched.get("process_match", matched["name"])
+        ok, out, err = ssh_run_simple_command(server, f"pkill -f '{pattern}'; echo done")
+        if ok:
+            print(green(f"  ✅ Kill signal sent to {matched['name']}."))
+        else:
+            print(red(f"  ❌ Failed: {err}"))
+        print()
+
+    def _view_worker_logs_menu(self, server: ServerConfig) -> None:
+        if not server.background_workers:
+            return
+
+        print("  Select worker to view logs:")
+        for idx, w in enumerate(server.background_workers, 1):
+            log = w.get("log_file", w["name"] + ".log")
+            print(f"    {idx}. {w['name']}  ({log})")
+        print("    0. Cancel")
+
+        try:
+            ch = input("  Your choice: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            return
+
+        if not ch.isdigit() or int(ch) == 0:
+            return
+
+        num = int(ch)
+        if num < 1 or num > len(server.background_workers):
+            print(red("  Invalid choice."))
+            return
+
+        w = server.background_workers[num - 1]
+        log_file = w.get("log_file", w["name"] + ".log")
+        log_path = f"{server.project_dir}/{log_file}"
+        cmd = f"tail -n 50 {log_path} 2>/dev/null || echo 'Log not found: {log_path}'"
+
+        print()
+        print(bold(f"  📄 Last 50 lines of {log_path} on {server.ssh_target}:"))
+        ok, out, _ = ssh_run_simple_command(server, cmd)
+        if out:
+            print()
+            for line in out.splitlines():
+                print(f"    {line}")
+        if not ok or not out:
+            print(yellow("  ⚠ Could not retrieve logs."))
+        print()
 
 
 # ==========================

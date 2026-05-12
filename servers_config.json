@@ -29,6 +29,27 @@
     "project_dir": "/home/user/thinsil/techbench_gaitway_main",
     "expected_networks": [
       "Thinsil2_5G"
+    ],
+    "background_workers": [
+      {
+        "name": "kafka-consumer",
+        "command": "python manage.py kafka_consumer",
+        "process_match": "manage.py kafka_consumer",
+        "log_file": "kafka_consumer.log"
+      },
+      {
+        "name": "celery-worker",
+        "command": "celery -A techbench worker -l info",
+        "process_match": "celery.*worker",
+        "log_file": "celery_worker.log"
+      }
+    ],
+    "startup_commands": [
+      {
+        "name": "bulk-upload",
+        "command": "python manage.py bulk_upload",
+        "log_file": "bulk_upload.log"
+      }
     ]
   },
   {
